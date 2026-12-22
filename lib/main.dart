@@ -211,7 +211,12 @@ class _MainScreenState extends State<MainScreen> {
     )
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setNavigationDelegate(NavigationDelegate(
-        onPageFinished: (u) {
+        onPageFinished: (u) async {
+          // Inyecta la sesion del terminal en el WebView ANTES que el sistema
+          // decida mostrar login. Asi la Sunmi nunca cae al login de mail+pass:
+          // si el WebView perdio la sesion (Android le vacia la memoria tras horas),
+          // esto la restablece sola y el cajero ve directo la grilla de PIN.
+          await _inyectarSesion();
           // Anula la impresion del navegador: todo imprime por el agente
           _web.runJavaScript('window.print = function(){};');
           // Le avisa al sistema web cual es la estacion de este Sunmi
@@ -229,6 +234,63 @@ class _MainScreenState extends State<MainScreen> {
   void dispose() {
     _timer?.cancel();
     super.dispose();
+  }
+
+  // Restablece la sesion del terminal dentro del WebView sin pasar por el login.
+  bool _sesionInyectada = false;
+  Future<void> _inyectarSesion() async {
+    try {
+      // Asegura que el cliente Dart tenga sesion de terminal.
+      var ses = supabase.auth.currentSession;
+      if (ses == null) {
+        try {
+          await supabase.auth.signInWithPassword(email: terminalEmail, password: terminalPass);
+          ses = supabase.auth.currentSession;
+        } catch (e) { _log('No pude loguear terminal: $e'); }
+      }
+      if (ses == null) return;
+      // Clave de localStorage que usa supabase-js: sb-<ref>-auth-token
+      const storageKey = 'sb-gakgvcsksskzemzomhkp-auth-token';
+      final u = ses.user;
+      final sessionJson = jsonEncode({
+        'access_token': ses.accessToken,
+        'refresh_token': ses.refreshToken,
+        'expires_at': ses.expiresAt,
+        'expires_in': ses.expiresIn,
+        'token_type': 'bearer',
+        'user': {
+          'id': u.id,
+          'email': u.email,
+          'aud': u.aud,
+          'role': u.role,
+        },
+      });
+      final payload = jsonEncode({storageKey: sessionJson});
+      // Inyecta la sesion solo si el WebView no la tiene. Recarga una sola vez
+      // seguida: si tras inyectar y recargar vuelve a faltar, no recarga en loop.
+      final js = '''
+        (function(){
+          try{
+            var data = $payload;
+            var key = '$storageKey';
+            var yaHabia = !!localStorage.getItem(key);
+            if(!yaHabia){ localStorage.setItem(key, data[key]); }
+            return yaHabia ? 'habia' : 'inyectada';
+          }catch(e){ return 'error:'+e; }
+        })();
+      ''';
+      final res = await _web.runJavaScriptReturningResult(js);
+      final r = res.toString().replaceAll('"', '');
+      if (r == 'inyectada') {
+        _log('Sesion terminal restablecida');
+        if (!_sesionInyectada) { _sesionInyectada = true; _web.reload(); }
+      } else {
+        // El WebView ya tenia sesion: reseteo el candado para la proxima perdida
+        _sesionInyectada = false;
+      }
+    } catch (e) {
+      _log('Inyeccion sesion falló: $e');
+    }
   }
 
   void _log(String m) {
